@@ -4,11 +4,14 @@ from dask import delayed
 import dask.array as da
 import numpy as np
 from dask.base import tokenize
-from scipy.ndimage import map_coordinates as ndimage_map_coordinates
+from dask.highlevelgraph import HighLevelGraph
 from scipy.ndimage import labeled_comprehension as\
     ndimage_labeled_comprehension
 
-from ..dispatch._utils import get_type
+from ..dispatch._dispatch_ndinterp import (
+    dispatch_asarray,
+    dispatch_map_coordinates,
+)
 
 
 def _map_single_coordinates_array_chunk(
@@ -30,12 +33,25 @@ def _map_single_coordinates_array_chunk(
        define a dask task and apply ndimage.map_coordinates
     4) outputs of ndimage.map_coordinates are rearranged to match input order
     """
+    map_coordinates_func = dispatch_map_coordinates(input)
+    asarray_func = dispatch_asarray(input)
+    meta = asarray_func([]).astype(input.dtype)
+
+    # Convert coordinates chunk to host NumPy array for lightweight
+    # chunk-index and slice-bound calculations on CPU.
+    coords_np = (
+        coordinates.get() if hasattr(coordinates, "get")
+        else np.asarray(coordinates)
+    )
+
+    if coords_np.shape[1] == 0:
+        return meta
 
     # STEP 1: Associate each coordinate in coordinates with
     # the chunk it maps to in the input array
 
     # get the input chunks each coordinate maps onto
-    coords_input_chunk_locations = coordinates.T // np.array(input.chunksize)
+    coords_input_chunk_locations = coords_np.T // np.array(input.chunksize)
 
     # map out-of-bounds chunk locations to valid input chunks
     coords_input_chunk_locations = np.clip(
@@ -77,7 +93,7 @@ def _map_single_coordinates_array_chunk(
     # (probably there's a more efficient way to do this)
     input_slices_lower = np.array([np.clip(
             ndimage_labeled_comprehension(
-                np.floor(coordinates[dim] - order // 2),
+                np.floor(coords_np[dim] - order // 2),
                 coords_input_chunk_locations_linear,
                 required_input_chunk_indices,
                 np.min, np.int64, 0),
@@ -86,7 +102,7 @@ def _map_single_coordinates_array_chunk(
 
     input_slices_upper = np.array([np.clip(
             ndimage_labeled_comprehension(
-                np.ceil(coordinates[dim] + order // 2) + 1,
+                np.ceil(coords_np[dim] + order // 2) + 1,
                 coords_input_chunk_locations_linear,
                 required_input_chunk_indices,
                 np.max, np.int64, 0),
@@ -97,13 +113,13 @@ def _map_single_coordinates_array_chunk(
         .swapaxes(1, 2)
 
     # STEP 3: For each previously obtained slice and its associated
-    # coordinates, define a dask task and apply ndimage.map_coordinates
+    # coordinates, define a dask task and apply dispatched map_coordinates
 
     # prepare building dask graph
     # define one task per associated input chunk
     name = "map_coordinates_chunk-%s" % tokenize(
         input,
-        coordinates,
+        coords_np,
         order,
         mode,
         cval,
@@ -114,19 +130,25 @@ def _map_single_coordinates_array_chunk(
 
     # pair map_coordinates calls with input slices and mapped coordinates
     values = []
+    rel_images = []
     for irc in range(len(required_input_chunks)):
 
         ric_slice = [slice(
-            input_slices[0][irc][dim],
-            input_slices[1][irc][dim])
+            int(input_slices[0][irc][dim]),
+            int(input_slices[1][irc][dim]))
             for dim in range(input.ndim)]
         ric_offset = input_slices[0][irc]
+        local_coords = asarray_func(
+            coords_np[:, required_input_chunk_coords_indices[irc]]
+            - ric_offset[:, None]
+        )
+        rel_image = input[tuple(ric_slice)]
+        rel_images.append(rel_image)
 
         values.append((
-            ndimage_map_coordinates,
-            input[tuple(ric_slice)],
-            coordinates[:, required_input_chunk_coords_indices[irc]]
-            - ric_offset[:, None],
+            map_coordinates_func,
+            (da.core.concatenate3, rel_image.__dask_keys__()),
+            local_coords,
             None,
             order,
             mode,
@@ -136,9 +158,15 @@ def _map_single_coordinates_array_chunk(
 
     # build dask graph
     dsk = dict(zip(keys, values))
-    ar = da.Array(dsk, name, tuple([list(coord_rc_count)]), input.dtype)
+    graph = HighLevelGraph.from_collections(
+        name, dsk, dependencies=rel_images
+    )
+    ar = da.Array(
+        graph, name, tuple([list(coord_rc_count)]),
+        dtype=input.dtype, meta=meta
+    )
 
-    # STEP 4: rearrange outputs of ndimage.map_coordinates
+    # STEP 4: rearrange outputs of map_coordinates
     # to match input order
     orig_order = np.argsort(
         [ic for ric_ci in required_input_chunk_coords_indices
@@ -146,7 +174,7 @@ def _map_single_coordinates_array_chunk(
 
     # compute result and reorder
     # (ordering first would probably unnecessarily inflate the task graph)
-    return ar.compute()[orig_order]
+    return ar.compute()[asarray_func(orig_order)]
 
 
 def map_coordinates(input, coordinates, order=3,
@@ -155,11 +183,13 @@ def map_coordinates(input, coordinates, order=3,
     Wraps ndimage.map_coordinates.
 
     Both the input and coordinate arrays can be dask arrays.
-    GPU arrays are not supported.
+    Chunkwise processing is performed using either
+    `scipy.ndimage.map_coordinates` or `cupyx.scipy.ndimage.map_coordinates`,
+    depending on the input array type.
 
     For each chunk in the coordinates array, the coordinates are computed
     and mapped onto the required slices of the input array. One task is
-    is defined for each input array chunk that has been associated to at
+    defined for each input array chunk that has been associated to at
     least one coordinate. The outputs of the tasks are then rearranged to
     match the input order. For more details see the docstring of
     '_map_single_coordinates_array_chunk'.
@@ -200,11 +230,6 @@ def map_coordinates(input, coordinates, order=3,
       - note the different default for `prefilter` compared to
         `scipy.ndimage.map_coordinates`, which is True by default.
     """
-    if "cupy" in str(get_type(input)) or "cupy" in str(get_type(coordinates)):
-        raise NotImplementedError(
-            "GPU cupy arrays are not supported by "
-            "dask_image.ndinterp.map_overlap")
-
     # if coordinate array is not a dask array, convert it into one
     if type(coordinates) is not da.Array:
         coordinates = da.from_array(coordinates, chunks=coordinates.shape)
@@ -220,6 +245,10 @@ def map_coordinates(input, coordinates, order=3,
     if type(input) is not da.Array:
         input = da.from_array(input, chunks=input.shape)
 
+    meta = dispatch_asarray(input)([]).reshape(
+        (0,) * (coordinates.ndim - 1)
+    ).astype(input.dtype)
+
     # Map each chunk of the coordinates array onto the entire input array.
     # 'input' is passed to `_map_single_coordinates_array_chunk` using a bit of
     # a dirty trick: it is split into its components and passed as a delayed
@@ -230,13 +259,16 @@ def map_coordinates(input, coordinates, order=3,
     # Discussion https://dask.discourse.group/t/passing-dask-objects-to-delayed-computations-without-triggering-compute/1441 # noqa: E501
     output = da.map_blocks(
         _map_single_coordinates_array_chunk,
-        delayed(da.Array)(input.dask, input.name, input.chunks, input.dtype),
+        delayed(da.Array)(
+            input.dask, input.name, input.chunks, input.dtype, meta=input._meta
+        ),
         coordinates,
         order=order,
         mode=mode,
         cval=cval,
         prefilter=prefilter,
         dtype=input.dtype,
+        meta=meta,
         chunks=coordinates.chunks[1:],
         drop_axis=0,
     )
