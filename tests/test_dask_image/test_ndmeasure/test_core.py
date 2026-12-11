@@ -1,5 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
+import contextlib
 import itertools as it
 import warnings as wrn
 
@@ -11,6 +12,18 @@ import scipy.ndimage
 import dask.array as da
 
 import dask_image.ndmeasure
+
+
+def _index_ndim_warn_ctx(ind):
+    if ind is not None and np.ndim(ind) > 1:
+        return pytest.warns(
+            FutureWarning,
+            match=(
+                "Having index with dimensionality greater than 1 "
+                "is undefined."
+            ),
+        )
+    return contextlib.nullcontext()
 
 
 @pytest.mark.parametrize(
@@ -125,8 +138,23 @@ def test_measure_props(funcname, shape, chunks, has_lbls, ind):
         )
         d_lbls = da.from_array(lbls, chunks=d.chunks)
 
-    a_r = np.array(sp_func(a, lbls, ind))
-    d_r = da_func(d, d_lbls, ind)
+    if (
+        funcname in (
+            "center_of_mass", "mean", "standard_deviation", "variance"
+        ) and
+        has_lbls and
+        ind is not None and
+        not np.isin(np.atleast_1d(ind), lbls).all()
+    ):
+        sp_ctx = np.errstate(invalid="ignore")
+    else:
+        sp_ctx = contextlib.nullcontext()
+
+    with sp_ctx:
+        a_r = np.array(sp_func(a, lbls, ind))
+
+    with _index_ndim_warn_ctx(ind):
+        d_r = da_func(d, d_lbls, ind)
 
     if a_r.dtype != d_r.dtype:
         wrn.warn(
@@ -196,7 +224,8 @@ def test_area(shape, chunks, has_lbls, ind):
     else:
         a_r = np.array(a.size)[()]
 
-    d_r = dask_image.ndmeasure.area(d, d_lbls, ind)
+    with _index_ndim_warn_ctx(ind):
+        d_r = dask_image.ndmeasure.area(d, d_lbls, ind)
 
     assert np.allclose(np.array(a_r), np.array(d_r), equal_nan=True)
 
@@ -236,7 +265,8 @@ def test_extrema(shape, chunks, has_lbls, ind):
         d_lbls = da.from_array(lbls, chunks=d.chunks)
 
     a_r = scipy.ndimage.extrema(a, lbls, ind)
-    d_r = dask_image.ndmeasure.extrema(d, d_lbls, ind)
+    with _index_ndim_warn_ctx(ind):
+        d_r = dask_image.ndmeasure.extrema(d, d_lbls, ind)
 
     assert len(a_r) == len(d_r)
 

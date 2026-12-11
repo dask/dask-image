@@ -1,5 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
+import contextlib
 import numbers
 import pathlib
 
@@ -73,14 +74,32 @@ def test_tiff_imread(tmpdir, seed, nframes, shape, dtype, is_pathlib_Path):  # n
 
     a = np.random.uniform(low=low, high=high, size=shape).astype(dtype)
 
+    photometric = (
+        "rgb" if a.ndim == 4 and a.shape[-1] == 3 else "minisblack"
+    )
     fn = str(dirpth.join("test.tiff"))
     with tifffile.TiffWriter(fn) as fh:
         for i in range(len(a)):
-            fh.write(a[i], contiguous=True)
+            fh.write(a[i], contiguous=True, photometric=photometric)
 
     if is_pathlib_Path:
         fn = pathlib.Path(fn)
-    d = dask_image.imread.imread(fn, nframes=nframes)
+
+    if nframes > shape[0]:
+        ctx = pytest.warns(
+            RuntimeWarning,
+            match="`nframes` larger than number of frames in file.",
+        )
+    elif nframes != -1 and shape[0] % nframes != 0:
+        ctx = pytest.warns(
+            RuntimeWarning,
+            match="`nframes` does not nicely divide number of frames in file.",
+        )
+    else:
+        ctx = contextlib.nullcontext()
+
+    with ctx:
+        d = dask_image.imread.imread(fn, nframes=nframes)
 
     if nframes == -1:
         nframes = shape[0]
@@ -95,6 +114,10 @@ def test_tiff_imread(tmpdir, seed, nframes, shape, dtype, is_pathlib_Path):  # n
     da.utils.assert_eq(a, d)
 
 
+@pytest.mark.filterwarnings(
+    "ignore:The plugin infrastructure in `skimage\\.io`:"
+    "FutureWarning:pims\\.image_sequence"
+)
 def test_tiff_imread_glob_natural_sort(tmpdir):
     dirpth = tmpdir.mkdir("test_imread")
     tifffile.imwrite(dirpth.join("10.tif"), np.array([10]))

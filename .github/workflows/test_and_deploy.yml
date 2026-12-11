@@ -39,7 +39,11 @@ jobs:
 
       - name: Run tests
         shell: bash -l {0}
-        run: pytest -v --cov=dask_image --cov-report lcov
+        run: >-
+          pytest -v
+          -W error
+          -W ignore::DeprecationWarning:skimage.util.dtype
+          --cov=dask_image --cov-report lcov
 
       - name: Coveralls Parallel
         uses: coverallsapp/github-action@v2.3.8
@@ -72,7 +76,7 @@ jobs:
           python -m pip install -e .[test]
 
       - name: Run tests (find_objects tests are skipped automatically)
-        run: pytest -v
+        run: pytest -v -W error
 
   test-latest-all-extras:
     # Verify dask-image works with the latest unfixed dependencies, including
@@ -97,7 +101,7 @@ jobs:
           python -m pip install -e .[dataframe,test]
 
       - name: Run tests
-        run: pytest -v
+        run: pytest -v -W error
 
   lint:
     runs-on: ubuntu-latest
