@@ -1,4 +1,5 @@
 import numpy as np
+from scipy import ndimage
 from dask.delayed import Delayed
 import dask.config as dask_config
 
@@ -12,17 +13,49 @@ def _array_chunk_location(block_id, chunks):
 
 
 def _find_bounding_boxes(x, array_location):
-    """An alternative to scipy.ndimage.find_objects.
-
-    We use this alternative because scipy.ndimage.find_objects
-    returns a tuple of length N, where N is the largest integer label.
-    This is not ideal for distributed labels, where there might be only
-    one or two objects in an image chunk labelled with very large integers.
-
-    This alternative function returns a pandas dataframe,
-    with one row per object found in the image chunk.
-    """
+    """Return bounding boxes indexed by the actual labels in this chunk."""
     import pandas as pd
+
+    columns = list(range(x.ndim))
+    if (isinstance(x, np.ndarray) and not np.ma.isMaskedArray(x)
+            and x.ndim and x.size and x.dtype.kind in "iu"):
+        largest = int(x.max())
+        word = np.dtype(np.intp).itemsize
+
+        # SciPy visits every pixel once, but reserves space for every label
+        # up to max_label. Keep its native bounds table smaller than x.
+        if (0 < largest <= x.nbytes // (word * (2 * x.ndim + 1))
+                and (x.dtype.kind == "u" or x.min() >= 0)):
+            boxes = ndimage.find_objects(x, max_label=largest)
+            bounds = {
+                x.dtype.type(i): tuple(
+                    slice(s.start + offset, s.stop + offset)
+                    for s, offset in zip(box, array_location)
+                )
+                for i, box in enumerate(boxes, 1) if box is not None
+            }
+            return pd.DataFrame.from_dict(bounds, orient="index",
+                                          columns=columns)
+
+        # For sparse chunks with large or negative labels, group only the
+        # foreground coordinates instead of allocating a table up to max.
+        count = np.count_nonzero(x)
+        if count == 0:
+            return pd.DataFrame.from_dict({}, orient="index", columns=columns)
+        if count <= x.nbytes // (word * (x.ndim + 4) + 2 * x.itemsize):
+            coords = np.nonzero(x)
+            values = x[coords]
+            order = np.argsort(values)
+            values = values[order]
+            starts = np.r_[0, np.flatnonzero(values[1:] != values[:-1]) + 1]
+            labels = values[starts].astype(x.dtype.type, copy=False)
+            bounds = {}
+            for i, (axis, offset) in enumerate(zip(coords, array_location)):
+                axis = axis[order]
+                lo = np.minimum.reduceat(axis, starts) + offset
+                hi = np.maximum.reduceat(axis, starts) + offset + 1
+                bounds[i] = list(map(slice, lo, hi))
+            return pd.DataFrame(bounds, index=labels)
 
     unique_vals = np.unique(x)
     unique_vals = unique_vals[unique_vals != 0]
@@ -37,8 +70,7 @@ def _find_bounding_boxes(x, array_location):
             for i, pos in enumerate(positions)
         )
         result[val] = slices
-    column_names = [i for i in range(x.ndim)]  # column names are: 0, 1, ... nD
-    return pd.DataFrame.from_dict(result, orient='index', columns=column_names)
+    return pd.DataFrame.from_dict(result, orient='index', columns=columns)
 
 
 def _combine_slices(slices):
