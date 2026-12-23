@@ -101,3 +101,34 @@ def test_find_objects_with_empty_chunks(label_image_with_empty_chunk):
         1: {111: slice(0, 2, None), 222: slice(3, 6, None)},
     })
     assert computed_result.equals(expected)
+
+
+@pytest.mark.parametrize("dtype, a, b", [
+    (np.uint16, 2, 7),
+    (np.int64, -3, 7),
+    (np.uint64, 2, 2**63 + 7),
+])
+def test_find_objects_label_range(dtype, a, b):
+    image = np.zeros((32, 36), dtype=dtype)
+    image[8:20, 10:25] = a
+    image[17:27, 14:29] = b
+    image = da.from_array(image, chunks=(16, 18))
+    bounds = dask_image.ndmeasure.find_objects(image).compute()
+    expected = pd.DataFrame({0: [slice(8, 20), slice(17, 27)],
+                             1: [slice(10, 25), slice(14, 29)]},
+                            index=np.array([a, b], dtype=dtype))
+    pd.testing.assert_frame_equal(bounds.sort_index(), expected)
+
+
+def test_sparse_labels_across_chunks():
+    image = np.zeros((20, 32, 48), dtype=np.int64)
+    image[1, 2, 3] = image[18, 29, 40] = -(2**58)
+    image[0, 31, 39] = image[11, 5, 43] = 2**59 + 1
+    labels = da.from_array(image, chunks=(10, 16, 24))
+    result = dask_image.ndmeasure.find_objects(labels).compute()
+    expected = pd.DataFrame({
+        0: [slice(1, 19), slice(0, 12)],
+        1: [slice(2, 30), slice(5, 32)],
+        2: [slice(3, 41), slice(39, 44)],
+    }, index=np.array([-(2**58), 2**59 + 1], dtype=np.int64))
+    pd.testing.assert_frame_equal(result.sort_index(), expected)
